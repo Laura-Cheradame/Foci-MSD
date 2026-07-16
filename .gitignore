@@ -1,0 +1,43 @@
+# ---- OS ----
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ---- Editors / IDEs ----
+.vscode/
+.idea/
+*.swp
+*~
+
+# ---- R ----
+.Rhistory
+.Rapp.history
+.RData
+.Rproj.user/
+*.Rproj
+.httr-oauth
+
+# ---- Python / Jython ----
+__pycache__/
+*.py[cod]
+*.pyo
+.ipynb_checkpoints/
+
+# ---- MATLAB ----
+*.asv
+*.m~
+slprj/
+codegen/
+*.mex*
+octave-workspace
+
+# Pipeline-generated data
+*.csv
+*.svg
+*.pdf
+*.tif
+*.tiff
+*.ilp
+
+# ---- Local, machine-specific override (if you keep one) ----
+.env

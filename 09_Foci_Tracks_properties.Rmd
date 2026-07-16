@@ -1,0 +1,399 @@
+```{r}
+# ============================================================
+# 09_Foci_Tracks_properties.Rmd
+# ------------------------------------------------------------
+# Purpose : Plot 53BP1 foci properties per cell-cycle class from the
+#           tracking output of 08_track_foci.py.
+#
+#   Panel 1 - Foci count  : mean foci per frame per nucleus
+#                           (one value per nucleus; zero-foci frames included)
+#   Panel 2 - Focus area  : mean area across all frames per track
+#                           (one value per track, in µm²)
+#   Panel 3 - Intensity   : mean raw intensity across all frames per track
+#                           (one value per track)
+#
+# Input   : foci_tracks.csv, foci_edges.csv (optional)  (from 08_track_foci.py)
+# Output  : foci_properties_frame_average.svg
+#           foci_properties_frameN_snapshot.svg
+#           foci_split_merge_events.svg
+#           (all written next to the input CSV)
+# Run in  : R / RStudio
+# ============================================================
+
+library(tidyverse)
+
+# ── PATH CONFIG ──────────────────────────────────────────────
+# No hardcoded paths: point to foci_tracks.csv interactively.
+TRACKS_CSV <- file.choose()   # select foci_tracks.csv
+OUT_SVG    <- file.path(dirname(TRACKS_CSV), "foci_properties.svg")
+
+# ── PARAMETERS ───────────────────────────────────────────────
+PIXEL_SIZE   <- 0.1816          # µm per pixel
+TOTAL_FRAMES <- 25              # adjust if any nucleus has fewer frames
+
+# Four groups: genotype x cell-cycle class
+GROUP_COLORS <- c(
+  "WT_G1"   = "#EBA9AF",  # light rose
+  "WT_S_G2" = "#DA727E",  # rose
+  "KO_G1"   = "#9A90A6",  # light eggplant
+  "KO_S_G2" = "#695C79"   # eggplant
+)
+
+
+# ---- read foci_tracks.csv ----
+cat("Reading:", TRACKS_CSV, "\n")
+T <- read_csv(TRACKS_CSV, show_col_types = FALSE) %>%
+  mutate(
+    # extract genotype from nucleus_id: nucleus_WT_1_10_G1 -> "WT"
+    genotype        = str_split_fixed(nucleus_id, "_", 5)[, 2],
+    cell_class      = factor(cell_class, levels = c("G1", "S_G2")),
+    group           = factor(paste(genotype, cell_class, sep = "_"),
+                             levels = c("WT_G1","WT_S_G2","KO_G1","KO_S_G2")),
+    area_um2        = area_px2 * PIXEL_SIZE^2,
+    global_track_id = paste(nucleus_id, track_id, sep = "_")
+  )
+
+cat(sprintf("Loaded %d spots | %d tracks | %d nuclei\n",
+            nrow(T),
+            n_distinct(T$global_track_id),
+            n_distinct(T$nucleus_id)))
+
+# ---- read foci_edges.csv ----
+edges_path <- file.path(dirname(TRACKS_CSV), "foci_edges.csv")
+if (file.exists(edges_path)) {
+  E <- read_csv(edges_path, show_col_types = FALSE) %>%
+    mutate(genotype      = str_split_fixed(nucleus_id, "_", 5)[, 2],
+           cell_class    = factor(cell_class, levels = c("G1", "S_G2")),
+           group         = factor(paste(genotype, cell_class, sep = "_"),
+                                  levels = c("WT_G1","WT_S_G2","KO_G1","KO_S_G2")),
+           global_source = paste(nucleus_id, source_track_id, sep = "_"),
+           global_target = paste(nucleus_id, target_track_id, sep = "_"))
+  cat(sprintf("Loaded %d edges\n", nrow(E)))
+  has_edges <- TRUE
+} else {
+  warning("foci_edges.csv not found - split/merge panels will be skipped.")
+  has_edges <- FALSE
+}
+
+```
+
+```{r}
+# ---- panel 1: mean foci count per nucleus ----
+# Count distinct tracks per nucleus per frame, then average across all TOTAL_FRAMES (including zero-foci frames not present in CSV).
+count_per_frame <- T %>%
+  group_by(nucleus_id, group, frame) %>%
+  summarise(n_foci = n_distinct(global_track_id), .groups = "drop")
+
+# Every nucleus x frame combination observed; fill missing frames with 0
+all_nucleus_frames <- T %>%
+  distinct(nucleus_id, group) %>%
+  crossing(frame = 0:(TOTAL_FRAMES - 1))   # 0-based frames from TrackMate
+
+count_filled <- all_nucleus_frames %>%
+  left_join(count_per_frame, by = c("nucleus_id", "group", "frame")) %>%
+  mutate(n_foci = replace_na(n_foci, 0))
+
+count_summary <- count_filled %>%
+  group_by(nucleus_id, group) %>%
+  summarise(mean_count = mean(n_foci), .groups = "drop")
+
+cat("\nFoci count per nucleus:\n")
+count_summary %>%
+  group_by(group) %>%
+  summarise(n_nuclei = n(),
+            mean = mean(mean_count),
+            sd   = sd(mean_count)) %>%
+  print()
+
+# ---- panel 2 & 3: per-track mean area and intensity ----
+track_summary <- T %>%
+  group_by(global_track_id, nucleus_id, group) %>%
+  summarise(
+    mean_area = mean(area_um2,     na.rm = TRUE),
+    mean_int  = mean(mean_int_raw, na.rm = TRUE),
+    .groups   = "drop"
+  )
+
+cat("\nArea and intensity per track:\n")
+track_summary %>%
+  group_by(group) %>%
+  summarise(n_tracks   = n(),
+            area_mean  = mean(mean_area),
+            area_sd    = sd(mean_area),
+            int_mean   = mean(mean_int),
+            int_sd     = sd(mean_int)) %>%
+  print()
+
+# ---- panel 4 & 5: mean splits and merges per track ----
+if (has_edges) {
+  # count split and merge events per global track id
+  split_counts <- E %>%
+    filter(event_type == "SPLIT") %>%
+    group_by(group, global_source) %>%
+    summarise(n_events = n(), .groups = "drop") %>%
+    rename(global_track_id = global_source)
+
+  merge_counts <- E %>%
+    filter(event_type == "MERGE") %>%
+    group_by(group, global_target) %>%
+    summarise(n_events = n(), .groups = "drop") %>%
+    rename(global_track_id = global_target)
+
+  # join to all tracks so tracks with zero events get a 0
+  all_tracks <- T %>%
+    distinct(global_track_id, group)
+
+  split_data <- all_tracks %>%
+    left_join(split_counts, by = c("global_track_id", "group")) %>%
+    mutate(n_events = replace_na(n_events, 0))
+
+  merge_data <- all_tracks %>%
+    left_join(merge_counts, by = c("global_track_id", "group")) %>%
+    mutate(n_events = replace_na(n_events, 0))
+
+  cat("\nSplit events per track:\n")
+  split_data %>% group_by(group) %>%
+    summarise(n_tracks = n(), mean = mean(n_events), sd = sd(n_events)) %>% print()
+  cat("\nMerge events per track:\n")
+  merge_data %>% group_by(group) %>%
+    summarise(n_tracks = n(), mean = mean(n_events), sd = sd(n_events)) %>% print()
+}
+```
+
+```{r}
+# ---- build plots ----
+theme_set(theme_bw(base_size = 11))
+common_theme <- theme(
+  panel.grid.minor  = element_blank(),
+  axis.title.x      = element_blank(),
+  legend.position   = "none"
+)
+# Panel 1: foci count
+p_count <- ggplot(count_summary, aes(x = group, y = mean_count, fill = group)) +
+  geom_boxplot(alpha        = 0.5,
+               width        = 0.45,
+               outlier.shape = NA,   # dots removed
+               fatten        = 1.5,  # median line thickness multiplier
+               colour        = "black") +
+  stat_summary(fun  = mean,
+               geom = "errorbar",
+               aes(ymin = after_stat(y), ymax = after_stat(y)),
+               width     = 0.45,
+               colour    = "red3",
+               linewidth = 0.8) +
+  scale_fill_manual(values = GROUP_COLORS) +
+  labs(title    = "Foci count per nucleus",
+       y        = "Mean foci per frame") +
+  common_theme
+# Panel 2: area
+p_area <- ggplot(track_summary, aes(x = group, y = mean_area, fill = group)) +
+  geom_boxplot(alpha        = 0.5,
+               width        = 0.45,
+               outlier.shape = NA,   # dots removed
+               fatten        = 1.5,  # median line thickness multiplier
+               colour        = "black") +
+  stat_summary(fun  = mean,
+               geom = "errorbar",
+               aes(ymin = after_stat(y), ymax = after_stat(y)),
+               width     = 0.45,
+               colour    = "red3",
+               linewidth = 0.8) +
+  scale_fill_manual(values = GROUP_COLORS) +
+  labs(title    = "Focus area per track",
+       y        = "Mean area (µm²)") +
+  common_theme
+# Panel 3: intensity
+p_int <- ggplot(track_summary, aes(x = group, y = mean_int, fill = group)) +
+  geom_boxplot(alpha        = 0.5,
+               width        = 0.45,
+               outlier.shape = NA,   # dots removed
+               fatten        = 1.5,  # median line thickness multiplier
+               colour        = "black") +
+  stat_summary(fun  = mean,
+               geom = "errorbar",
+               aes(ymin = after_stat(y), ymax = after_stat(y)),
+               width     = 0.45,
+               colour    = "red3",
+               linewidth = 0.8) +
+  scale_fill_manual(values = GROUP_COLORS) +
+  labs(title    = "Focus intensity per track",
+       y        = "Mean intensity (AU)") +
+  common_theme
+
+# Panel 4 & 5: split / merge events (only if edges CSV was found)
+if (has_edges) {
+  make_event_plot <- function(data, title_str) {
+    ggplot(data, aes(x = group, y = n_events, fill = group)) +
+      geom_boxplot(alpha        = 0.5,
+                   width        = 0.45,
+                   outlier.shape = NA,
+                   fatten        = 1.5,
+                   colour        = "black") +
+      stat_summary(fun  = mean,
+                   geom = "errorbar",
+                   aes(ymin = after_stat(y), ymax = after_stat(y)),
+                   width     = 0.45,
+                   linetype  = "dashed",
+                   colour    = "red3",
+                   linewidth = 0.8) +
+      scale_fill_manual(values = GROUP_COLORS) +
+      labs(title    = title_str,
+           y        = "Events per track") +
+      common_theme
+  }
+  p_split <- make_event_plot(split_data, "Split events per track")
+  p_merge <- make_event_plot(merge_data, "Merge events per track")
+}
+
+p_count
+p_area
+p_int
+if (has_edges) {
+  p_split
+  p_merge
+}
+```
+
+
+```{r}
+# ---- panel 1 alt: foci count snapshot at frame 10 ----
+SNAPSHOT_FRAME <- 10   # 0-based, matches TrackMate frame indexing
+
+count_snapshot <- count_filled %>%
+  filter(frame == SNAPSHOT_FRAME) %>%
+  select(nucleus_id, group, n_foci)
+
+cat(sprintf("\nFoci count at frame %d:\n", SNAPSHOT_FRAME))
+count_snapshot %>%
+  group_by(group) %>%
+  summarise(n_nuclei = n(),
+            mean     = mean(n_foci),
+            sd       = sd(n_foci)) %>%
+  print()
+
+# ---- panel 2 & 3 alt: area / intensity snapshot at frame 10 ----
+# (SNAPSHOT_FRAME already defined above, from the count snapshot)
+
+track_snapshot <- T %>%
+  filter(frame == SNAPSHOT_FRAME) %>%
+  select(global_track_id, nucleus_id, group, area_um2, mean_int_raw)
+
+cat(sprintf("\nArea and intensity at frame %d:\n", SNAPSHOT_FRAME))
+track_snapshot %>%
+  group_by(group) %>%
+  summarise(n_tracks   = n(),
+            area_mean  = mean(area_um2),
+            area_sd    = sd(area_um2),
+            int_mean   = mean(mean_int_raw),
+            int_sd     = sd(mean_int_raw)) %>%
+  print()
+
+p_count_snapshot <- ggplot(count_snapshot, aes(x = group, y = n_foci, fill = group)) +
+  geom_boxplot(alpha         = 0.5,
+               width         = 0.45,
+               outlier.shape = NA,
+               fatten        = 1.5,
+               colour        = "black") +
+  stat_summary(fun  = mean,
+               geom = "errorbar",
+               aes(ymin = after_stat(y), ymax = after_stat(y)),
+               width     = 0.45,
+               colour    = "red3",
+               linewidth = 0.8) +
+  scale_fill_manual(values = GROUP_COLORS) +
+  labs(title    = sprintf("Foci count at frame %d", SNAPSHOT_FRAME),
+       y        = "Foci count") +
+  common_theme
+
+p_area_snapshot <- ggplot(track_snapshot, aes(x = group, y = area_um2, fill = group)) +
+  geom_boxplot(alpha         = 0.5,
+               width         = 0.45,
+               outlier.shape = NA,
+               fatten        = 1.5,
+               colour        = "black") +
+  stat_summary(fun  = mean,
+               geom = "errorbar",
+               aes(ymin = after_stat(y), ymax = after_stat(y)),
+               width     = 0.45,
+               colour    = "red3",
+               linewidth = 0.8) +
+  scale_fill_manual(values = GROUP_COLORS) +
+  labs(title    = sprintf("Focus area at frame %d", SNAPSHOT_FRAME),
+       y        = "Area (µm²)") +
+  common_theme
+
+p_int_snapshot <- ggplot(track_snapshot, aes(x = group, y = mean_int_raw, fill = group)) +
+  geom_boxplot(alpha         = 0.5,
+               width         = 0.45,
+               outlier.shape = NA,
+               fatten        = 1.5,
+               colour        = "black") +
+  stat_summary(fun  = mean,
+               geom = "errorbar",
+               aes(ymin = after_stat(y), ymax = after_stat(y)),
+               width     = 0.45,
+               colour    = "red3",
+               linewidth = 0.8) +
+  scale_fill_manual(values = GROUP_COLORS) +
+  labs(title    = sprintf("Focus intensity at frame %d", SNAPSHOT_FRAME),
+       y        = "Intensity (AU)") +
+  common_theme
+
+p_area_snapshot
+p_int_snapshot
+p_count_snapshot
+```
+```{r}
+# ---- combine and save: FRAME-AVERAGE patchwork (count, area, intensity) ----
+library(patchwork)   # install.packages("patchwork") if needed
+
+combined_mean <- (p_count | p_area | p_int) +
+  plot_annotation(
+    title = "53BP1 foci properties by cell-cycle class (frame-average)",
+    theme = theme(plot.title = element_text(size = 14, hjust = 0.5))
+  )
+
+print(combined_mean)
+
+OUT_SVG_MEAN <- file.path(dirname(TRACKS_CSV), "foci_properties_frame_average.svg")
+svglite::svglite(OUT_SVG_MEAN, width = 10, height = 5)
+print(combined_mean)
+dev.off()
+cat("Saved:", OUT_SVG_MEAN, "\n")
+
+
+# ---- combine and save: FRAME-10 SNAPSHOT patchwork (count, area, intensity) ----
+combined_snapshot <- (p_count_snapshot | p_area_snapshot | p_int_snapshot) +
+  plot_annotation(
+    title = sprintf("53BP1 foci properties by cell-cycle class (frame %d snapshot)", SNAPSHOT_FRAME),
+    theme = theme(plot.title = element_text(size = 14, hjust = 0.5))
+  )
+
+print(combined_snapshot)
+
+OUT_SVG_SNAPSHOT <- file.path(dirname(TRACKS_CSV), sprintf("foci_properties_frame%d_snapshot.svg", SNAPSHOT_FRAME))
+svglite::svglite(OUT_SVG_SNAPSHOT, width = 10, height = 5)
+print(combined_snapshot)
+dev.off()
+cat("Saved:", OUT_SVG_SNAPSHOT, "\n")
+
+
+# ---- combine and save: SPLIT/MERGE patchwork (own figure) ----
+if (has_edges) {
+  combined_events <- (p_split | p_merge) +
+    plot_annotation(
+      title = "53BP1 foci split/merge events by cell-cycle class",
+      theme = theme(plot.title = element_text(size = 14, hjust = 0.5))
+    )
+
+  print(combined_events)
+
+  OUT_SVG_EVENTS <- file.path(dirname(TRACKS_CSV), "foci_split_merge_events.svg")
+  svglite::svglite(OUT_SVG_EVENTS, width = 8, height = 5)
+  print(combined_events)
+  dev.off()
+  cat("Saved:", OUT_SVG_EVENTS, "\n")
+} else {
+  cat("Skipping split/merge patchwork: foci_edges.csv not found.\n")
+}
+```
